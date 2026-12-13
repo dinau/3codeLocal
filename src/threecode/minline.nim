@@ -229,6 +229,7 @@ const
   vkInsert = 0x2D'i32
   vkDelete = 0x2E'i32
   vkReturn = 0x0D'i32
+  vkBack = 0x08'i32
   vkTab = 0x09'i32
   vkEscape = 0x1B'i32
   vkSpace = 0x20'i32
@@ -328,6 +329,27 @@ var pastedLastChar: int32 = 0
   ## Character of the last pasted key-DOWN record translated, so the LF that
   ## completes a CRLF paste pair is read as one line break.
 
+var imeCommitPending = false
+  ## A printable key-DOWN with no virtual key (vk == 0) just translated.
+  ## Only the IME writes characters that way: conhost injects a committed
+  ## composition string as charless key records, immediately ahead of the
+  ## Enter that ended the composition (microsoft/terminal#20471). That
+  ## Enter arrives as a plain VK_RETURN/CR record, indistinguishable from
+  ## a real press, and used to submit the draft mid-composition. The flag
+  ## marks the next Enter as the conversion's confirm candidate; whether
+  ## it is swallowed is decided by `imeConfirmQueued`.
+
+var imeConfirmQueued = false
+  ## Whether a VK_RETURN key-down was already queued behind the commit
+  ## text's last record. conhost injects the committed string and the
+  ## Enter that ended it as one batch, so a forwarded confirm Enter sits
+  ## in the queue at that moment (`confirmEnterQueued`); an IME that
+  ## consumes its confirm Enter (the Japanese one does) leaves nothing,
+  ## and the user's own submit press cannot exist yet - it is typed
+  ## after the commit lands. Causal, not timed: no window to tune, and
+  ## reader lag cannot flip the verdict the way a millisecond deadline
+  ## could.
+
 const consolePasteBurstDepth* = 4
   ## Records still queued behind the one just read before the reader calls
   ## the input a paste. A clipboard paste lands in the console queue as one
@@ -348,7 +370,7 @@ proc consolePasteRun*(queued: int32; latched: var bool) =
     pastedLastChar = 0
 
 proc consoleKeyVtBytes*(vk, ch, mods: int32; down: bool;
-                        pasted = false): seq[int] =
+                        pasted = false; confirmQueued = false): seq[int] =
   ## One console key event translated to the VT byte grammar the editor
   ## decodes. Printables ride their key-DOWN; control chars follow
   ## `lastCtlDown`'s pairing rule; navigation keys become CSI sequences
@@ -382,7 +404,12 @@ proc consoleKeyVtBytes*(vk, ch, mods: int32; down: bool;
     lastSynthDownVk = vk
     return csiSeq($vk & ";" & $consoleModParam(mods) & "u")
   if vk == vkReturn and down and not isAltGr and not hasCtrl and
+      not (imeCommitPending and imeConfirmQueued) and
       (mods and (shiftPressed or leftAltPressed or rightAltPressed)) != 0:
+    # (the imeCommitPending guard: the Enter that confirms an IME
+    # conversion rides in with the Shift modifier the English letters
+    # before it left held - it is the composition's confirm, not a
+    # Shift+Enter newline, so let it fall to the swallow check below.)
     # Enter is the one control key whose chords have no console spelling:
     # the record carries a bare CR whether or not a modifier is held, so
     # Shift+Enter (insert a newline) and Alt+Enter submitted the prompt
@@ -423,6 +450,8 @@ proc consoleKeyVtBytes*(vk, ch, mods: int32; down: bool;
     return csiSeq($vk & ";" & $consoleModParam(mods) & "u")
   if ch != 0 and ch >= 32:
     if not down: return @[]
+    imeCommitPending = vk == 0
+    imeConfirmQueued = vk == 0 and confirmQueued
     # Pair UTF-16 surrogates across consecutive KEY_EVENT_RECORDs.
     if ch >= 0xD800 and ch <= 0xDBFF:
       pendingHighSurrogate = ch
@@ -452,6 +481,15 @@ proc consoleKeyVtBytes*(vk, ch, mods: int32; down: bool;
     return @[codepoint.int]
   if ch != 0 and ch < 32:
     if down:
+      if vk == vkReturn and imeCommitPending and imeConfirmQueued:
+        # The Enter that confirms an IME conversion - it was already in
+        # the queue when the commit text landed. Swallow the press;
+        # `lastSynthDownVk` keeps its up record silent too.
+        imeCommitPending = false
+        imeConfirmQueued = false
+        lastSynthDownVk = vk
+        return @[]
+      imeCommitPending = false
       lastCtlDown = ch
       lastSynthDownVk = -1
       return @[ch.int]
@@ -459,6 +497,22 @@ proc consoleKeyVtBytes*(vk, ch, mods: int32; down: bool;
       # Up of a synthesized Ctrl+digit whose up record still carries the
       # folded control char (Ctrl+3 -> ESC): already reported on the down.
       lastSynthDownVk = -1
+      return @[]
+    if vk == vkReturn or vk == vkBack:
+      # An Enter or Backspace UP whose DOWN never arrived is never
+      # input. Backspace rides the same shape: the IME consumes the
+      # DOWN that empties the composition, and the lone UP that conhost
+      # injects then left through the quirk branch below as a BS byte,
+      # deleting a committed character the moment the composition was
+      # deleted away (probe: imeprobe.log, vk=0x0008 down=false). The
+      # same holds for the IME confirm's Enter: its DOWN is consumed by
+      # the IME, keyed Shift printables before it clear
+      # `imeCommitPending`, and the orphan up used to leave as a CR,
+      # submitting the draft the moment the conversion was confirmed.
+      # A real press's byte is always reported by its own DOWN, so an
+      # up-only Enter or Backspace stays silent unconditionally; when
+      # `imeCommitPending` is set the flag is kept - the DOWN is the
+      # very next record and still needs the confirm verdict.
       return @[]
     if ch == lastCtlDown:
       lastCtlDown = -1              # this up closes its down: already sent
@@ -522,12 +576,59 @@ when defined(windows):
     int32(rec[16]) or (int32(rec[17]) shl 8) or (int32(rec[18]) shl 16) or
         (int32(rec[19]) shl 24)
 
-  proc recordVtBytes(rec: ptr ConsoleRecord; pasted = false): seq[int] =
+  var imeTracePath = ""
+  var imeTraceChecked = false
+
+  proc imeTrace(rec: ptr ConsoleRecord; src: string; emitted: int) =
+    ## Append one line per key record to `$THREECODE_IMETRACE` when set.
+    ## The confirm-Enter swallow rests on timing and record-shape
+    ## assumptions that fail only intermittently on some machines; this
+    ## is how the moment it fires gets captured - vk, char, direction,
+    ## modifiers, and what left the translator, per record.
+    if not imeTraceChecked:
+      imeTraceChecked = true
+      imeTracePath = getEnv("THREECODE_IMETRACE")
+    if imeTracePath.len == 0: return
+    var f: File
+    if f.open(imeTracePath, fmAppend):
+      f.writeLine formatFloat(epochTime(), ffDecimal, 3), " ", src,
+          " vk=", recordVk(rec), " ch=", recordChar(rec),
+          " down=", recordKeyDown(rec),
+          " mods=0x", toHex(recordModifiers(rec), 8),
+          " emitted=", emitted
+      f.close()
+
+  type RawRecord = array[20, uint8]
+    ## One INPUT_RECORD as the kernel lays it out (EventType@0, union@4,
+    ## KEY_EVENT_RECORD 16 bytes): the stride a multi-record peek needs.
+    ## `ConsoleRecord` is padded to 32 and would misparse a batch.
+
+  proc confirmEnterQueued(): bool =
+    ## Whether a VK_RETURN key-down is queued behind the record at the
+    ## queue head. Non-destructive: `PeekConsoleInputW` copies records
+    ## out without consuming them, so the commit text stays in place
+    ## while the translator decides.
+    var buf: array[8, RawRecord]
+    var got: int32 = 0
+    let h = getStdHandle(STD_INPUT_HANDLE_ML)
+    if h == 0 or peekConsoleInputW(h, addr buf[0], 8, addr got) == 0:
+      return false
+    for i in 1 ..< int(got):
+      let r = addr buf[i]
+      if uint16(r[0]) == uint16(keyEventRecord) and r[4] != 0 and
+          r[10] == 0x0D'u8 and r[11] == 0'u8:
+        return true
+    false
+
+  proc recordVtBytes(rec: ptr ConsoleRecord; pasted = false;
+                     src = ""): seq[int] =
     ## One KEY_EVENT record translated to the VT byte grammar the editor
     ## decodes (`consoleKeyVtBytes`); non-key events carry no bytes.
     if int32(uint16(rec[0])) != keyEventRecord: return @[]
-    consoleKeyVtBytes(recordVk(rec), recordChar(rec), recordModifiers(rec),
-                      recordKeyDown(rec), pasted)
+    result = consoleKeyVtBytes(recordVk(rec), recordChar(rec),
+                               recordModifiers(rec), recordKeyDown(rec),
+                               pasted, confirmEnterQueued())
+    imeTrace(rec, src, result.len)
 
   proc consoleQueueDepth(): int32 =
     ## Key records queued right now, or 0 when the queue cannot be read.
@@ -546,7 +647,7 @@ when defined(windows):
     ## run of pasted text.
     if int32(uint16(rec[0])) != keyEventRecord: return @[]
     consolePasteRun(consoleQueueDepth(), pasteRun)
-    recordVtBytes(rec, pasted = pasteRun)
+    recordVtBytes(rec, pasted = pasteRun, src = "read")
 
   var vtPending: Deque[int]
     ## Translated console bytes not yet returned by `getchr`. Owned by
@@ -574,7 +675,7 @@ when defined(windows):
       var got: int32 = 0
       if peekConsoleInputW(h, addr rec[0], 1, addr got) == 0 or got == 0:
         return false
-      if recordVtBytes(addr rec).len > 0: return true
+      if recordVtBytes(addr rec, src = "peek").len > 0: return true
       discard readConsoleInputW(h, addr rec[0], 1, addr got)
     false
 

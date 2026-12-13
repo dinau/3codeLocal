@@ -256,6 +256,79 @@ suite "windows console Enter chords":
     check enterRecord(mods = shiftPressed, ch = 0) == "\e[13;2u"
     check enterRecord(mods = shiftPressed, ch = 0, down = false).len == 0
 
+  test "the Enter that confirms an IME conversion does not submit":
+    # conhost injects the committed composition string as charless key
+    # records (vk == 0) with the Enter that ended it already queued
+    # behind (probe: up, down, up). The commit text sees that Enter in
+    # the queue and marks it the confirm; the orphan up used to leave
+    # through the up-without-down quirk as a CR and submit the draft
+    # before the down was swallowed; all three records stay silent.
+    check consoleKeyVtBytes(vk = 0, ch = 0x3053'i32, mods = 0,
+                            down = true, confirmQueued = true).len > 0
+    check enterRecord(down = false).len == 0
+    check enterRecord().len == 0
+    check enterRecord(down = false).len == 0
+    # The next Enter is a real press and submits as always.
+    check enterRecord() == "\r"
+
+  test "the confirm Enter keeps its Shift modifier and is still swallowed":
+    # The English letters typed with Shift before the confirm leave the
+    # modifier held (or stale) on the Enter record: it arrives as a
+    # Shift+Enter-shaped press. It is the composition's confirm, not a
+    # newline, so the chord spelling must not win over the swallow - and
+    # once swallowed, a later genuine Shift+Enter opens a newline again.
+    check consoleKeyVtBytes(vk = 0, ch = 0x3053'i32, mods = 0,
+                            down = true, confirmQueued = true).len > 0
+    check enterRecord(mods = shiftPressed).len == 0
+    check enterRecord(mods = shiftPressed, down = false).len == 0
+    check enterRecord(mods = shiftPressed) == "\e[13;2u"
+
+  test "the confirm Enter after keyed Shift printables leaves only an orphan up":
+    # Probe (imeprobe.log): the IME commits the kana as charless records,
+    # the Shift+letters ride real keys (vk != 0) - clearing
+    # `imeCommitPending` - and the confirm Enter's DOWN is consumed by
+    # the IME, so a lone UP record arrives. That orphan up used to leave
+    # through the up-without-down quirk as a CR and submit the draft the
+    # moment the conversion was confirmed: one press, two Enters' worth.
+    discard consoleKeyVtBytes(vk = 0, ch = 0x3042'i32, mods = 0,
+                              down = true, confirmQueued = false)
+    check consoleKeyVtBytes(vk = ord('A').int32, ch = ord('A').int32,
+                            mods = shiftPressed, down = true) == @[ord('A')]
+    check enterRecord(down = false).len == 0
+    # The next Enter is a real press (down first) and submits.
+    check enterRecord() == "\r"
+
+  test "the Backspace that empties an IME composition leaves only an orphan up":
+    # Probe (imeprobe.log): deleting the last composition character is
+    # consumed by the IME, and the lone Backspace UP conhost injects
+    # used to leave through the up-without-down quirk as a BS byte,
+    # deleting a committed character. It must stay silent; a real
+    # Backspace (down first) still deletes.
+    check consoleKeyVtBytes(vk = 0x08'i32, ch = 8, mods = 0,
+                            down = false).len == 0
+    check consoleKeyVtBytes(vk = 0x08'i32, ch = 8, mods = 0,
+                            down = true) == @[8]
+    check consoleKeyVtBytes(vk = 0x08'i32, ch = 8, mods = 0,
+                            down = false).len == 0
+
+  test "an Enter after an IME commit whose confirm Enter was consumed submits":
+    # The Japanese IME consumes the Enter that confirms the conversion: no
+    # VK_RETURN record is queued behind the committed text, so the user's
+    # next Enter is a real submit press and must go through. The verdict
+    # is causal - nothing was queued at commit time - not a deadline, so
+    # reader lag cannot flip it the way the old millisecond window could.
+    check consoleKeyVtBytes(vk = 0, ch = 0x3053'i32, mods = 0,
+                            down = true, confirmQueued = false).len > 0
+    check enterRecord() == "\r"
+    check enterRecord(down = false).len == 0
+
+  test "an Enter after a keyed printable still submits":
+    # A printable that rode a real key (vk != 0) is not IME output; the
+    # Enter behind it is a genuine submit.
+    check consoleKeyVtBytes(vk = ord('A').int32, ch = ord('a').int32,
+                            mods = 0, down = true) == @[ord('a')]
+    check enterRecord() == "\r"
+
   test "the Shift+Enter record opens a newline in the prompt":
     var ed = initEditor()
     let d = mtu.newDriver()
