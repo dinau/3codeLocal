@@ -3,6 +3,10 @@ Changelog
 Unreleased
 
 - **Windows IME confirm keys no longer act twice.** The confirm Enter is swallowed when queued behind the committed composition text, and orphaned Enter/Backspace key-up records (the IME consumed the key down) are silenced, so they no longer submit the draft or delete a committed character. (`src/threecode/minline.nim`, `tests/core/test_windows_keys.nim`)
+- **`:resume` plays the session history.** `:resume <id>` inside a
+  running REPL now replays the loaded conversation into scrollback, the
+  same `❯`/`●`/tool rows a startup `-r` paints, committed below the
+  command's own output and above the live footer.
 
 0.9.0  sandbox ask gate, Windows 32-slot isolation and OS baselines in default
        rules, goal mode and snapshots, :btw side questions, ACP and --rpc,
