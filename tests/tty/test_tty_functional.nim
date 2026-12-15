@@ -713,6 +713,19 @@ suite "terminal visual contract":
     tty.expectInHistory "resume with :resume <id>"
     tty.send ":resume " & targetId & "\n"
     tty.expectInHistory "resumed " & targetId
+    # The seeded turn replays into scrollback below the command output,
+    # the same rows a startup `-r` paints, so the swap lands the user in
+    # the resumed conversation instead of only rewiring it.
+    tty.expectInHistory "seeded question"
+    tty.expectInHistory "seeded answer"
+    let swapped = tty.historyText()
+    let swapRow = swapped.find("resumed " & targetId)
+    check swapRow >= 0
+    if swapRow >= 0:
+      let questionRow = swapped.find("seeded question", swapRow)
+      let answerRow = swapped.find("seeded answer", questionRow)
+      check questionRow > swapRow
+      check answerRow > questionRow
     # The token bar carries the seeded turn's usage in the typing-ready
     # shape a startup resume paints: ↑80 is the raw fresh input
     # (prompt 100 minus the 20 cached tokens riding ↻), ↓20 the output.
@@ -820,23 +833,16 @@ suite "terminal visual contract":
       check "Feature xyz" notin liveLog
       tty.send ":resume Feature xyz\n"
       tty.expectInHistory "session not found: Feature xyz"
-      # Rename again, wipe the conversation (:clear rotates to a fresh
-      # unnamed id), and resume the named session by name alone.
+      # Rename again, wipe the conversation (:clear stays on the same
+      # session id and keeps its name in the same .3log).
       tty.send ":rename Feature xyz\n"
       tty.expectInHistory "session named: Feature xyz"
-      # Idle, then a beat, before :clear: the ack paints before the editor
-      # restarts for the next line, and bytes that land in that window
-      # are dropped (":clear" reached the app as "lear" in runs
-      # 46901878253 and 46933100627 and went to the model as a prompt;
-      # the idle signal alone did not clear the window).
       tty.expectIdleCaret(30_000)
       tty.drain(400)
       tty.send ":clear\n"
       tty.expectInHistory "══════════"
       tty.send ":resume Feature xyz\n"
-      tty.expectInHistory "resumed " & liveId
-      # :session reports the swapped-in id (snapshot the count before the
-      # send: the result can commit faster than a post-send snapshot).
+      tty.expectInHistory "already on session " & liveId
       let sessionsBefore = tty.countInHistory(liveId)
       tty.send ":session\n"
       tty.expectNewInHistory(liveId, sessionsBefore)
