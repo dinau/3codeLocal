@@ -437,6 +437,8 @@ when defined(tcNativeGui):
 proc main() =
   startupTrace("main-enter")
   turns.onAskNotification = proc(shown: string) {.gcsafe.} =
+    if shown.len > 0:
+      interactiveRpcPushEvent("ask", $fatprompt.askGateGeneration() & "\tallow " & shown & "?")
     if notifyEnabled:
       notifyDesktop("Permission needed", shown)
   when defined(tcNativeGui):
@@ -1144,7 +1146,7 @@ proc main() =
             fatprompt.postAskRule(sc, gen)
           dropQueuedCommand(cmd)
           return
-      let cStripped = cmd.strip
+      let cStripped = colonForm(cmd).strip
       if cStripped.startsWith(":"):
         let sp = cStripped.find({' ', '\t', '\n'})
         var nm = if sp < 0: cStripped else: cStripped[0 ..< sp]
@@ -1213,6 +1215,8 @@ proc main() =
         dropQueuedCommand(cmd)
   )
 
+  proc performInteractiveDetach(force, preferHeadless, contTurn: bool)
+
   proc runModeKickoff(m: ModeDesc; armText = ""): bool
     ## Forward: defined after runTurnWithSafetyNet, used by the command
     ## paths below (runDeferredCommand, the idle loop) and the startup
@@ -1266,6 +1270,8 @@ proc main() =
       # themselves inside their output commit.
       commitTranscriptBytes("", restoreEditor = true, reserveFooter = false)
     var res = handleCommandResult(cmd, messages, session, prof, editor)
+    if res.recognized and res.detachRequested:
+      performInteractiveDetach(res.detachForce, res.detachHeadless, contTurn = false)
     if not res.recognized:
       res = CommandResult(recognized: true, ok: false, name: "command",
                           body: "unknown command: " & cmd.strip &
@@ -1319,6 +1325,47 @@ proc main() =
       saveSession(session, messages)
     except SessionSaveError as e:
       commitTranscriptBytes(errLnS(e.msg), true)
+
+  proc performInteractiveDetach(force, preferHeadless, contTurn: bool) =
+    let sid = sessionIdFromPath(session.savePath)
+    let cwdNow = session.cwd
+    let modelNow =
+      if activeCurrent.len > 0: activeCurrent
+      elif prof.name.len > 0: prof.name & "." & prof.model
+      else: prof.model
+    when defined(posix):
+      let localViewer =
+        if not preferHeadless: interactiveRpcPickLocalTtyClient()
+        else: ""
+    else:
+      let localViewer = ""
+    saveSessionReporting(session, messages)
+    saveHandoffSidecar(session.savePath, HandoffState(
+      continueTurn: contTurn,
+      rateLimitUntil: api.currentRateLimitUntil(),
+      promotedFromPid: getCurrentProcessId(),
+      grants: sandbox.sessionGrantsSnapshot(),
+    ))
+    interactiveRpcEmitHandoff(sid, promoteClientId = localViewer)
+    sleep 220
+    stopInteractiveRpc()
+    releaseActiveSessionLock()
+    releaseActiveDirLock()
+    emitFatPromptEvent clearPendingHintEvent()
+    emitFatPromptEvent clearBarEvent()
+    termengine.renderFooter(clearFooterFrame(), inputThreadRunning,
+                            addr editor)
+    if localViewer.len > 0:
+      stdout.writeLine &"● detached {sid} (promoted local viewer)"
+    else:
+      if not notifyOrchestratorAdopt(cwdNow, sid, modelNow, doContinue = contTurn):
+        let pid = spawnDetachedHeadless(cwdNow, sid, modelNow, doContinue = contTurn)
+        if pid <= 0:
+          stderr.writeLine "3code: failed to spawn detached headless session"
+          quit(1)
+      stdout.writeLine &"● detached {sid} (headless)"
+    stdout.flushFile()
+    quit(0)
 
   proc handleBufferedAfterTurn(interrupted: bool): bool =
     ## Drain the queue in order once the turn yields: each queued prompt
@@ -1621,6 +1668,59 @@ proc main() =
         api.restoreRateLimitDeadline(hs.rateLimitUntil)
       for g in hs.grants:
         discard sandbox.applySessionGrantRule(g)
+    # Interactive local RPC host (on by default, opt-out via `--no-rpc` or
+    # `[settings] rpc = off`). Exposes hardened loopback RPC with real-time
+    # mirroring so `3code attach` and mobile/orchestrator can observe, prompt,
+    # and trigger promotion/headless detach.
+    let rpcSettingOff = runtime.get("rpc").toLowerAscii in ["off", "false", "0", "no"]
+    if (prompt == "" or interactive) and not noRpc and not rpcSettingOff:
+      let sid0 = sessionIdFromPath(session.savePath)
+      let rpcPort = startInteractiveRpc(session.cwd, prof.model, sid0,
+                                        formatScrollbackTsv(messages))
+      if rpcPort > 0:
+        termengine.mirrorTranscriptHook = proc(bytes: string) {.gcsafe.} =
+          let plain = stripAnsi(bytes).replace("\r\n", "\n").replace('\r', '\n').strip
+          if plain.len == 0 or plain.startsWith("● ") or plain.startsWith("❯ "):
+            return
+          if plain.startsWith("» ") or plain.startsWith("⚑ "):
+            interactiveRpcPushEvent("notice", plain)
+          else:
+            interactiveRpcPushEvent("tool", plain)
+        fatprompt.mirrorContentDelta = proc(chunk: string) {.gcsafe.} =
+          interactiveRpcPushEvent("delta", chunk)
+        fatprompt.mirrorReasoningDelta = proc(text: string) {.gcsafe.} =
+          interactiveRpcPushEvent("reasoning", text)
+        fatprompt.mirrorRetryNotice = proc(msg: string) {.gcsafe.} =
+          interactiveRpcPushEvent("retry", msg)
+        fatprompt.mirrorFinalUsage = proc(usage: Usage; window, elapsed: int) {.gcsafe.} =
+          let w = if window > 0: $window else: "-"
+          interactiveRpcPushEvent("usage",
+            &"prompt={usage.promptTokens} completion={usage.completionTokens} window={w} elapsed={elapsed}")
+        fatprompt.mirrorAskArmed = proc(gen: int) {.gcsafe.} =
+          interactiveRpcSetWaitingAsk(true)
+        fatprompt.mirrorAskResolved = proc(gen: int) {.gcsafe.} =
+          interactiveRpcAskResolved(gen)
+        ui.remoteInputPollHook = proc(line: var string; emptySubmit: var bool;
+                                      isDetach: var bool; detachForce: var bool;
+                                      detachMode: var string): bool =
+          if interactiveRpcConsumeHandoff(detachForce, detachMode):
+            isDetach = true
+            return true
+          var pText = ""
+          var isCont = false
+          if interactiveRpcPopPrompt(pText, isCont):
+            if isCont:
+              emptySubmit = true
+              line = ""
+            else:
+              line = pText
+            return true
+          false
+        turns.detachYieldHook = proc(): bool {.closure, gcsafe.} =
+          interactiveRpcHandoffPending()
+        api.handoffWaitHook = proc(): bool {.closure, gcsafe.} =
+          interactiveRpcHandoffPending()
+
     if resume and not promoted:
       stdout.write "\n"
       stdout.styledWriteLine styleDim, &"● resumed {sessionIdFromPath(session.savePath)}", resetStyle
@@ -1663,6 +1763,7 @@ proc main() =
     pluginsDiscoverAndLoad()
     pluginOnSessionStart(session.savePath, session.cwd, prof.name,
                          prof.model, messages.len > 1, messages.len)
+
     # The startup paint is a render boundary the tty harness synchronizes
     # on: without the frame event the first captured frame can predate the
     # chrome (or miss it entirely when the PTY burst is coalesced).
@@ -1702,100 +1803,6 @@ proc main() =
                               addr editor)
       quit(0)
 
-    # Interactive local RPC host (on by default, opt-out via `--no-rpc` or
-    # `[settings] rpc = off`). Exposes hardened loopback RPC with real-time
-    # mirroring so `3code attach` and mobile/orchestrator can observe, prompt,
-    # and trigger promotion/headless detach.
-    let rpcSettingOff = runtime.get("rpc").toLowerAscii in ["off", "false", "0", "no"]
-    if not noRpc and not rpcSettingOff:
-      let sid0 = sessionIdFromPath(session.savePath)
-      let rpcPort = startInteractiveRpc(session.cwd, prof.model, sid0,
-                                        formatScrollbackTsv(messages))
-      if rpcPort > 0:
-        termengine.mirrorTranscriptHook = proc(bytes: string) {.gcsafe.} =
-          let plain = stripAnsi(bytes).replace("\r\n", "\n").replace('\r', '\n').strip
-          if plain.len == 0 or plain.startsWith("● ") or plain.startsWith("❯ "):
-            return
-          if plain.startsWith("» ") or plain.startsWith("⚑ "):
-            interactiveRpcPushEvent("notice", plain)
-          else:
-            interactiveRpcPushEvent("tool", plain)
-        fatprompt.mirrorContentDelta = proc(chunk: string) {.gcsafe.} =
-          interactiveRpcPushEvent("delta", chunk)
-        fatprompt.mirrorReasoningDelta = proc(text: string) {.gcsafe.} =
-          interactiveRpcPushEvent("reasoning", text)
-        fatprompt.mirrorRetryNotice = proc(msg: string) {.gcsafe.} =
-          interactiveRpcPushEvent("retry", msg)
-        fatprompt.mirrorFinalUsage = proc(usage: Usage; window, elapsed: int) {.gcsafe.} =
-          let w = if window > 0: $window else: "-"
-          interactiveRpcPushEvent("usage",
-            &"prompt={usage.promptTokens} completion={usage.completionTokens} window={w} elapsed={elapsed}")
-        fatprompt.mirrorAskArmed = proc(gen: int) {.gcsafe.} =
-          interactiveRpcSetWaitingAsk(true)
-          interactiveRpcPushEvent("ask", $gen & "\tsandbox permission requested")
-        fatprompt.mirrorAskResolved = proc(gen: int) {.gcsafe.} =
-          interactiveRpcAskResolved(gen)
-        ui.remoteInputPollHook = proc(line: var string; emptySubmit: var bool;
-                                      isDetach: var bool; detachForce: var bool;
-                                      detachMode: var string): bool =
-          if interactiveRpcConsumeHandoff(detachForce, detachMode):
-            isDetach = true
-            return true
-          var pText = ""
-          var isCont = false
-          if interactiveRpcPopPrompt(pText, isCont):
-            if isCont:
-              emptySubmit = true
-              line = ""
-            else:
-              line = pText
-            return true
-          false
-        turns.detachYieldHook = proc(): bool {.closure, gcsafe.} =
-          interactiveRpcHandoffPending()
-        api.handoffWaitHook = proc(): bool {.closure, gcsafe.} =
-          interactiveRpcHandoffPending()
-
-    proc performInteractiveDetach(force, preferHeadless, contTurn: bool) =
-      let sid = sessionIdFromPath(session.savePath)
-      let cwdNow = session.cwd
-      let modelNow =
-        if activeCurrent.len > 0: activeCurrent
-        elif prof.name.len > 0: prof.name & "." & prof.model
-        else: prof.model
-      when defined(posix):
-        let localViewer =
-          if not preferHeadless: interactiveRpcPickLocalTtyClient()
-          else: ""
-      else:
-        let localViewer = ""
-      saveHandoffSidecar(session.savePath, HandoffState(
-        continueTurn: contTurn,
-        rateLimitUntil: api.currentRateLimitUntil(),
-        promotedFromPid: getCurrentProcessId(),
-        grants: sandbox.sessionGrantsSnapshot(),
-      ))
-      interactiveRpcEmitHandoff(sid, promoteClientId = localViewer)
-      sleep 180
-      stopInteractiveRpc()
-      saveSessionReporting(session, messages)
-      releaseActiveSessionLock()
-      releaseActiveDirLock()
-      emitFatPromptEvent clearPendingHintEvent()
-      emitFatPromptEvent clearBarEvent()
-      termengine.renderFooter(clearFooterFrame(), inputThreadRunning,
-                              addr editor)
-      if localViewer.len > 0:
-        stdout.writeLine &"● detached {sid} (promoted local viewer)"
-      else:
-        if not notifyOrchestratorAdopt(cwdNow, sid, modelNow, doContinue = contTurn):
-          let pid = spawnDetachedHeadless(cwdNow, sid, modelNow, doContinue = contTurn)
-          if pid <= 0:
-            stderr.writeLine "3code: failed to spawn detached headless session"
-            quit(1)
-        stdout.writeLine &"● detached {sid} (headless)"
-      stdout.flushFile()
-      quit(0)
 
     if continueOnStart and prof.name != "" and messages.len > 1:
       if runTurnWithSafetyNet():
