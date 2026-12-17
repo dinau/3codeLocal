@@ -1,5 +1,34 @@
 Changelog
 
+Unreleased
+
+- **Parallel tool calls on the Gemini wire.** A model turn with several
+  tool calls is answered by one `role: tool` message per call; the native
+  Gemini translation sent each as its own `user` content, which the API
+  rejects (strict user/model alternation, and the functionResponse count
+  must match the turn's functionCall count), so batched reads failed with
+  a 400 and models fell back to one read per turn. All user-side parts
+  (tool results, harness notes) now merge into the single `user` content
+  answering the model turn.
+- **Ctrl-O toggles the live follow.** Pressing Ctrl-O while a tool call runs
+  expanded it to the live follow and then named Ctrl-8 (a Ctrl+digit chord
+  half the terminals never report) as the way out. The same key now
+  collapses what it expanded: Ctrl-O follows the running call, and the next
+  press returns to the capped viewport (`:unshow`), so the follow's stop
+  hint names Ctrl-O. `:show N` / `:unshow` are unchanged.
+
+- **Reasoning in the scrollback (`show_reasoning`).** Model reasoning used
+  to appear only as a one-line ticker scrub above the prompt, off the
+  record. With `show_reasoning = on` in `[settings]` (off by default)
+  reasoning streams into the scrollback as a plain muted `✻` item - no
+  markdown, wrapped to the terminal width, a two-space continuation indent
+  - committed line by line exactly like a reply, and the ticker row goes
+  off (it stays reserved for retry countdowns and live notices). The
+  setting only affects tokens going forward: reasoning from earlier turns
+  appears after you exit and resume, replayed from the `reasoning` record
+  the session log has always kept next to its assistant message. No
+  `:command`; `show-reasoning` spelling accepted.
+
 0.9.1  readonly sandbox grants, :resume replay, and sandbox/prompt fixes
 
 - **Windows IME confirm keys no longer act twice.** The confirm Enter is swallowed when queued behind the committed composition text, and orphaned Enter/Backspace key-up records (the IME consumed the key down) are silenced, so they no longer submit the draft or delete a committed character. (`src/threecode/minline.nim`, `tests/core/test_windows_keys.nim`)
